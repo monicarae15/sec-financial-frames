@@ -1,0 +1,25 @@
+name: Refresh SEC financials
+on:
+  workflow_dispatch:
+  push:
+    paths: ['refresh.py', '.github/workflows/refresh.yml']
+  schedule:
+    - cron: '37 2 * * 2-6'
+permissions:
+  contents: write
+concurrency: sec-snapshot
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Read public filings and validate coverage
+        run: python3 refresh.py
+      - name: Publish snapshot
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add latest.json
+          git diff --cached --quiet || git commit -m "Update public SEC frames"
+          git push
