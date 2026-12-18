@@ -67,7 +67,7 @@ def build():
  for k in ('n6','n5','r6','a6','d6','f6'):
   if sum(k in m for m in output.values())<500:raise ValueError('Insufficient coverage '+k)
  return [companies,output,{'checked':today.isoformat()}]
-from urllib.parse import urlencode,urlsplit
+from urllib.parse import urlsplit
 # Fixed public quote universe. No user or account data.
 symbols='HOOD HIMS SOFI NVDA AMD AAPL AMZN GOOG GOOGL META MSFT NFLX TSLA PLTR QCOM AAL ACHR CIFR DAR DELL IREN SG SNEX AVGO MU INTC ORCL CRWD SHOP UBER COIN JPM BAC V MA WMT COST KO PEP LLY UNH XOM CVX DIS IBM CSCO CRM ADBE PYPL ABBV JNJ MCD ABNB PANW RDDT CAT HD BA NKE SBUX NOW TXN'.split()
 names='Robinhood|Hims|SoFi|Nvidia|AMD|Apple|Amazon|Google|Google|Meta Platforms|Microsoft|Netflix|Tesla|Palantir|Qualcomm|American Airlines|Archer Aviation|Cipher Mining|Darling Ingredients|Dell Technologies|IREN|Sweetgreen|StoneX|Broadcom|Micron|Intel|Oracle|CrowdStrike|Shopify|Uber|Coinbase|JPMorgan|Bank of America|Visa Inc|Mastercard|Walmart|Costco|Coca-Cola|PepsiCo|Eli Lilly|UnitedHealth|Exxon|Chevron|Disney|IBM|Cisco|Salesforce|Adobe|PayPal|AbbVie|Johnson & Johnson|McDonald|Airbnb|Palo Alto Networks|Reddit|Caterpillar Inc|Home Depot|Boeing|Nike|Starbucks|ServiceNow|Texas Instruments'.split('|')
@@ -82,25 +82,51 @@ def fetch_events(cik):
   if not re.fullmatch(r'\d{10}-\d{2}-\d{6}',acc):continue
   out.append([date,form,acc,re.findall(r'\d\.\d\d',items or '')])
  return out[:8]
-def headlines(group):
- query='('+' OR '.join('"'+name+'"' for name in group)+') sourcelang:english'
- url='https://api.gdeltproject.org/api/v2/doc/doc?'+urlencode(dict(query=query,mode='artlist',format='json',maxrecords=250,timespan='7d',sort='datedesc'))
- with urlopen(Request(url,headers={'User-Agent':agent}),timeout=15) as res:
-  articles=json.loads(res.read(4000000))['articles']
- result={n:[] for n in group}
- for entry in articles:
-  url=entry.get('url','')
-  parts=urlsplit(url)
-  if len(url)>1600 or parts.scheme!='https' or not any(parts.hostname in (x,'www.'+x) for x in hosts):continue
-  title=' '.join(entry.get('title','').split())
-  if not 12<len(title)<230:continue
-  date=dt.datetime.strptime(entry['seendate'][:8],'%Y%m%d').date()
-  if not 0<=(today-date).days<=7:continue
-  for name,rows in result.items():
-   if len(rows)>=5 or not re.search(r'\b'+re.escape(name)+r'\b',title,re.I):continue
-   if any(x[1]==title or x[2]==url for x in rows):continue
-   rows.append([date.isoformat(),title,url])
- return result
+import io,zipfile,html
+def sample_news(events,companies):
+ root='https://data.gdeltproject.org/gdeltv2/'
+ with urlopen(root+'lastupdate.txt',timeout=10) as response:
+  stamp=re.search(rb'/(\d{14})\.gkg\.csv\.zip',response.read(4096))[1].decode()
+ start=dt.datetime.strptime(stamp,'%Y%m%d%H%M%S')
+ if not 0<=(today-start.date()).days<=1:raise ValueError('Outdated GDELT index')
+ patterns={n:re.compile(r'\b'+re.escape(n)+r'\b',re.I) for n in names}
+ samples={n:[] for n in patterns}
+ count=0
+ for offset in range(0,24,2):
+  batch=start-dt.timedelta(hours=offset)
+  date=batch.date().isoformat()
+  try:
+   with urlopen(root+batch.strftime('%Y%m%d%H%M%S')+'.gkg.csv.zip',timeout=15) as response:
+    z=zipfile.ZipFile(io.BytesIO(response.read(20000000)))
+   if len(z.infolist())!=1 or z.infolist()[0].file_size>100000000:continue
+   with z.open(z.infolist()[0]) as rows:
+    for row in rows:
+     fields=row.decode('utf8','replace').split('\t')
+     if len(fields)<27 or fields[3].removeprefix('www.') not in hosts:continue
+     url=fields[4]
+     if len(url)>1600 or not url.startswith('https://') or urlsplit(url).hostname not in (fields[3],'www.'+fields[3]):continue
+     match=re.search(r'<PAGE_TITLE>(.*?)</PAGE_TITLE>',fields[26])
+     if not match:continue
+     title=' '.join(html.unescape(match[1]).split())
+     if not 12<len(title)<230:continue
+     for n,rx in patterns.items():
+      if len(samples[n])<5 and rx.search(title):samples[n].append([date,title,url])
+   count+=1
+  except HTTPError as err:
+   if err.code in (403,429):break
+  except (OSError,zipfile.BadZipFile,ValueError):pass
+  time.sleep(.75)
+ if not count:return
+ for symbol,n in zip(symbols,names):
+  if symbol not in companies:continue
+  entry=events.setdefault(str(companies[symbol][1]),{})
+  saved=[]
+  for story in samples[n]+entry.get('news',[]):
+   if len(saved)>=5:break
+   if (today-dt.date.fromisoformat(story[0])).days>7 or any(s[1]==story[1] or s[2]==story[2] for s in saved):continue
+   saved.append(story)
+  entry.update(news=saved,newsDay=start.date().isoformat(),samples=count)
+ print('GDELT Project archive samples',count,flush=True)
 def supplement(result,old):
  companies,_,meta=result
  prior=old[2].get('events',{}) if old else {}
@@ -118,19 +144,8 @@ def supplement(result,old):
    failures+=1
   except Exception:failures+=1
  print('SEC companies checked',sum(e.get('checked')==today.isoformat() for e in events.values()),flush=True)
- errors=0
- for start in range(0,len(names),6):
-  if start:time.sleep(6)
-  try:
-   batch=headlines(list(dict.fromkeys(names[start:start+6])))
-   for t,n in zip(symbols,names):
-    if n in batch and t in companies:
-     events.setdefault(str(companies[t][1]),{}).update(news=batch[n],newsDay=today.isoformat())
-   errors=0
-  except Exception as exc:
-   print('GDELT batch unavailable',type(exc).__name__,getattr(exc,'code',''),flush=True)
-   errors+=1
-   if errors>=2 or getattr(exc,'code',0) in (403,429):break
+ try:sample_news(events,companies)
+ except Exception as exc:print('Archive unavailable',type(exc).__name__,flush=True)
  print('GDELT Project • matched articles',sum(len(e.get('news',[])) for e in events.values()),flush=True)
 if __name__=='__main__':
  target=Path(sys.argv[1] if len(sys.argv)>1 else 'latest.json')
